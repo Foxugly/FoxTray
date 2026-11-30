@@ -123,16 +123,36 @@ def on_stop_all(
 class _TaskRunnerProtocol(Protocol):
     def run(self, key: str, command: list[str], cwd: Path) -> None: ...
     def is_running(self, key: str) -> bool: ...
+    def stop(self, key: str) -> bool: ...
     def kill_all(self) -> int: ...
 
 
-def on_exit(icon: Closable, task_manager: _TaskRunnerProtocol) -> None:
+def _kill_all_and_forget(
+    icon: object,
+    task_manager: _TaskRunnerProtocol,
+    clear_services: Callable[[], None] | None,
+) -> None:
     killed = task_manager.kill_all()
+    # Everything (services included) is dead now: drop the persisted services
+    # so the next tray start doesn't look for them.
+    if clear_services is not None:
+        try:
+            clear_services()
+        except Exception:
+            log.warning("clearing persisted services failed", exc_info=True)
     if killed > 0:
         try:
             icon.notify(f"{killed} task(s) killed", title="FoxTray")  # type: ignore[attr-defined]
         except Exception:
             pass
+
+
+def on_exit(
+    icon: Closable,
+    task_manager: _TaskRunnerProtocol,
+    clear_services: Callable[[], None] | None = None,
+) -> None:
+    _kill_all_and_forget(icon, task_manager, clear_services)
     icon.stop()
 
 
@@ -142,6 +162,7 @@ def on_stop_all_and_exit(
     user_initiated: set[str],
     active_names: Sequence[str],
     task_manager: _TaskRunnerProtocol,
+    clear_services: Callable[[], None] | None = None,
 ) -> None:
     for name in active_names:
         user_initiated.add(name)
@@ -150,12 +171,7 @@ def on_stop_all_and_exit(
     except Exception as exc:
         if hasattr(icon, "notify"):
             _notify_error(icon, exc)  # type: ignore[arg-type]
-    killed = task_manager.kill_all()
-    if killed > 0:
-        try:
-            icon.notify(f"{killed} task(s) killed", title="FoxTray")  # type: ignore[attr-defined]
-        except Exception:
-            pass
+    _kill_all_and_forget(icon, task_manager, clear_services)
     icon.stop()
 
 
@@ -181,13 +197,68 @@ def on_run_script(
     script: config.Script,
     icon: Notifier,
 ) -> None:
-    key = f"script:{script.name}"
     try:
-        task_manager.run(key, script.resolved_command(), script.path)
+        task_manager.run(script.key, script.resolved_command(), script.path)
     except tasks.TaskAlreadyRunning:
         icon.notify(f"{script.name} is already running", title="FoxTray")
     except Exception as exc:
         _notify_error(icon, exc)
+
+
+def _run_hook(on_done: Callable[[], None] | None, what: str) -> None:
+    if on_done is None:
+        return
+    try:
+        on_done()
+    except Exception:
+        log.warning("%s on_done hook failed", what, exc_info=True)
+
+
+def on_stop_script(
+    task_manager: _TaskRunnerProtocol,
+    script: config.Script,
+    icon: Notifier,
+    on_done: Callable[[], None] | None = None,
+) -> None:
+    """Kill a running script (service or oneshot) in a background thread —
+    kill_tree can take seconds and the pystray menu thread must stay free.
+    The "<name> stopped" balloon comes from the completion callback."""
+    def _run() -> None:
+        try:
+            if not task_manager.stop(script.key):
+                icon.notify(f"{script.name} is not running", title="FoxTray")
+        except Exception as exc:
+            _notify_error(icon, exc)
+        finally:
+            _run_hook(on_done, "on_stop_script")
+    threading.Thread(target=_run, name=f"stop-{script.key}", daemon=True).start()
+
+
+def on_restart_script(
+    task_manager: _TaskRunnerProtocol,
+    script: config.Script,
+    icon: Notifier,
+    restarting: set[str],
+    on_done: Callable[[], None] | None = None,
+) -> None:
+    """Stop (waiting for the tree to die) then start again, in a background
+    thread. ``restarting`` carries the key while it runs so the completion
+    callback of the old process stays silent (no "stopped" balloon)."""
+    def _run() -> None:
+        restarting.add(script.key)
+        try:
+            task_manager.stop(script.key)
+            task_manager.run(script.key, script.resolved_command(), script.path)
+            icon.notify(f"↻ {script.name} restarted", title="FoxTray")
+        except tasks.TaskAlreadyRunning:
+            # stop() timed out: the old process is still there.
+            icon.notify(f"⚠ {script.name} did not stop; restart aborted", title="FoxTray")
+        except Exception as exc:
+            _notify_error(icon, exc)
+        finally:
+            restarting.discard(script.key)
+            _run_hook(on_done, "on_restart_script")
+    threading.Thread(target=_run, name=f"restart-{script.key}", daemon=True).start()
 
 
 _ABOUT_TITLE = "About FoxTray"

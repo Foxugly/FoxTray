@@ -549,3 +549,51 @@ def test_config_log_retention_rejects_bool(tmp_path: Path) -> None:
     yaml_body = SAMPLE_YAML.rstrip() + "\n\nlog_retention: true\n"
     with pytest.raises(config.ConfigError, match="log_retention"):
         config.load(write_config(tmp_path, yaml_body))
+
+
+SERVICE_YAML = """
+projects: []
+scripts:
+  - name: Worker
+    path: D:\\scripts\\worker
+    command: python worker.py
+"""
+
+
+def test_script_mode_defaults_to_oneshot(tmp_path: Path) -> None:
+    cfg = config.load(write_config(tmp_path, SCRIPTS_YAML))
+    assert all(s.mode == "oneshot" for s in cfg.scripts)
+    assert all(s.is_service is False for s in cfg.scripts)
+    assert all(s.auto_restart is False for s in cfg.scripts)
+
+
+def test_script_mode_service_parsed(tmp_path: Path) -> None:
+    body = SERVICE_YAML + "    mode: service\n    auto_restart: true\n"
+    script = config.load(write_config(tmp_path, body)).scripts[0]
+    assert script.mode == "service"
+    assert script.is_service is True
+    assert script.auto_restart is True
+    assert script.key == "script:Worker"
+
+
+def test_script_service_without_auto_restart_defaults_false(tmp_path: Path) -> None:
+    body = SERVICE_YAML + "    mode: service\n"
+    assert config.load(write_config(tmp_path, body)).scripts[0].auto_restart is False
+
+
+def test_script_rejects_invalid_mode(tmp_path: Path) -> None:
+    body = SERVICE_YAML + "    mode: daemon\n"
+    with pytest.raises(config.ConfigError, match="mode"):
+        config.load(write_config(tmp_path, body))
+
+
+def test_script_rejects_auto_restart_on_oneshot(tmp_path: Path) -> None:
+    body = SERVICE_YAML + "    auto_restart: true\n"
+    with pytest.raises(config.ConfigError, match="mode: service"):
+        config.load(write_config(tmp_path, body))
+
+
+def test_script_rejects_non_bool_auto_restart(tmp_path: Path) -> None:
+    body = SERVICE_YAML + "    mode: service\n    auto_restart: \"yes\"\n"
+    with pytest.raises(config.ConfigError, match="boolean"):
+        config.load(write_config(tmp_path, body))

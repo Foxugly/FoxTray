@@ -311,6 +311,8 @@ def _noop_handlers() -> tray.Handlers:
         on_copy_url=lambda u: None,
         on_open_log=lambda path: None,
         on_toggle_autostart=lambda: None,
+        on_stop_script=lambda s: None,
+        on_restart_script=lambda s: None,
     )
 
 
@@ -558,6 +560,8 @@ def _noop_handlers_with_tasks() -> tray.Handlers:
         on_copy_url=lambda u: None,
         on_open_log=lambda path: None,
         on_toggle_autostart=lambda: None,
+        on_stop_script=lambda s: None,
+        on_restart_script=lambda s: None,
     )
 
 
@@ -635,7 +639,8 @@ def test_menu_running_script_shows_disabled_suffix() -> None:
     scripts_item = next(i for i in items if i.text == "Scripts")
     git_pull = scripts_item.submenu[0]
     assert git_pull.text == "Git pull (running…)"
-    assert git_pull.enabled is False
+    # A running oneshot is now a submenu offering Stop + Open log.
+    assert [s.text for s in git_pull.submenu] == ["Stop", "Open log"]
 
 
 def test_menu_scripts_item_placed_before_stop_all() -> None:
@@ -802,3 +807,63 @@ def test_menu_project_submenu_places_logs_after_folders() -> None:
     submenu_texts = [s.text for s in items[0].submenu if not s.separator]
     assert submenu_texts.index("Open backend folder") < submenu_texts.index("Open backend log")
     assert submenu_texts.index("Open frontend folder") < submenu_texts.index("Open frontend log")
+
+
+def _recording_handlers(calls: list[tuple[str, object]]) -> tray.Handlers:
+    import dataclasses
+
+    return dataclasses.replace(
+        _noop_handlers(),
+        on_run_script=lambda s: calls.append(("run", s.name)),
+        on_stop_script=lambda s: calls.append(("stop", s.name)),
+        on_restart_script=lambda s: calls.append(("restart", s.name)),
+        on_open_log=lambda path: calls.append(("log", path)),
+    )
+
+
+def _scripts_submenu(script: config.Script, running: set[str], calls: list) -> tray.MenuItemSpec:
+    cfg = config.Config(projects=[], scripts=(script,))
+    items = tray.build_menu_items(cfg, None, {}, _recording_handlers(calls), running_tasks=running)
+    return next(i for i in items if i.text == "Scripts").submenu[0]
+
+
+_SERVICE = config.Script(name="Worker", path=Path("D:\\w"), command="python w.py", mode="service")
+_ONESHOT = config.Script(name="Git pull", path=Path("D:\\x"), command="git pull")
+
+
+def test_menu_stopped_service_offers_start_and_log(tmp_appdata: Path) -> None:
+    calls: list = []
+    item = _scripts_submenu(_SERVICE, set(), calls)
+    assert item.text == "○ Worker"
+    assert [s.text for s in item.submenu] == ["Start", "Open log"]
+    item.submenu[0].action()
+    item.submenu[1].action()
+    assert calls == [("run", "Worker"), ("log", tmp_appdata / "logs" / "tasks" / "script_Worker.log")]
+
+
+def test_menu_running_service_offers_stop_restart_log(tmp_appdata: Path) -> None:
+    calls: list = []
+    item = _scripts_submenu(_SERVICE, {"script:Worker"}, calls)
+    assert item.text == "● Worker"
+    assert [s.text for s in item.submenu] == ["Stop", "Restart", "Open log"]
+    for entry in item.submenu:
+        entry.action()
+    assert [c[0] for c in calls] == ["stop", "restart", "log"]
+
+
+def test_menu_idle_oneshot_is_plain_runnable_item() -> None:
+    calls: list = []
+    item = _scripts_submenu(_ONESHOT, set(), calls)
+    assert item.text == "Git pull"
+    assert item.submenu == ()
+    item.action()
+    assert calls == [("run", "Git pull")]
+
+
+def test_menu_running_oneshot_offers_stop_and_log() -> None:
+    calls: list = []
+    item = _scripts_submenu(_ONESHOT, {"script:Git pull"}, calls)
+    assert item.text == "Git pull (running…)"
+    assert item.enabled is True
+    item.submenu[0].action()
+    assert calls == [("stop", "Git pull")]

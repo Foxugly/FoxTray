@@ -14,7 +14,8 @@ terminals.
   - open the URL or copy it;
   - open the project root or the backend / frontend logs;
   - per-project tasks (e.g. `migrate`, `npm install`).
-- **Scripts menu:** one-shot commands that are not tied to a project.
+- **Scripts menu:** commands that are not tied to a project — one-shot, or long-running
+  *services* you can start / stop / restart from the tray.
 - **Reliability:**
   - process-tree kill, so no orphan `node` keeps port 4200;
   - waits on the health check before reporting a project as running;
@@ -61,11 +62,24 @@ personal to each machine. Start from `config.example.yaml`.
 | `health_url` | project | URL polled for health (default: `url`) |
 | `auto_restart` | project | relaunch after a crash that follows a healthy start |
 | `path_root` | project | folder opened by « Open project root » (absolute) |
-| `scripts` | top level | one-shot commands (`name`, `path`, `command`, optional `venv`) |
+| `scripts` | top level | commands not tied to a project (`name`, `path`, `command`, optional `venv`, `mode`, `auto_restart`) — see below |
 | `auto_start` | top level | project started when the tray launches |
 | `log_retention` | top level | rotated logs kept per component (default 2) |
 
 `%VAR%` / `${VAR}` environment variables are expanded in paths (`path`, `path_root`).
+
+### Script services
+
+A script runs once by default (`mode: oneshot`): click it, it runs to completion, a balloon
+reports « done » or « failed ». While it runs its entry offers **Stop** and **Open log**.
+
+`mode: service` is for long-running processes. The Scripts menu shows `○ name` (stopped:
+**Start**, **Open log**) or `● name` (running: **Stop**, **Restart**, **Open log**). A service
+that exits on its own raises « stopped unexpectedly »; with `auto_restart: true` (only allowed
+on services) FoxTray relaunches it, capped at 3 restarts per 120 s like projects. Running
+services are recorded in `state.json`: if FoxTray restarts, it re-adopts those still alive
+(PID + creation time checked) and never kills anything at startup. **Exit** still kills every
+script, services included. Script logs go to `%APPDATA%\foxtray\logs\tasks\`.
 
 ## Build `FoxTray.exe`
 

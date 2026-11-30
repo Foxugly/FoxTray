@@ -91,12 +91,30 @@ class Project:
     auto_restart: bool = False
 
 
+SCRIPT_MODES = ("oneshot", "service")
+
+
 @dataclass(frozen=True)
 class Script:
     name: str
     path: Path
     command: str
     venv: str | None = None
+    # "oneshot": run to completion (the original behaviour).
+    # "service": long-running process the tray can start / stop / restart,
+    # persisted in state.json so a FoxTray restart re-adopts it.
+    mode: str = "oneshot"
+    # Only meaningful (and only accepted by the parser) for mode == "service".
+    auto_restart: bool = False
+
+    @property
+    def is_service(self) -> bool:
+        return self.mode == "service"
+
+    @property
+    def key(self) -> str:
+        """TaskManager key for this script (also names its log file)."""
+        return f"script:{self.name}"
 
     def resolved_command(self) -> list[str]:
         parts = shlex.split(self.command)
@@ -290,7 +308,24 @@ def _parse_script(raw: dict[str, Any]) -> Script:
     venv = raw.get("venv")
     if venv is not None and (not isinstance(venv, str) or not venv):
         raise ConfigError(f"script {name!r}: venv must be a non-empty string if present")
-    return Script(name=name, path=path, command=command, venv=venv)
+    mode = raw.get("mode", "oneshot")
+    if mode not in SCRIPT_MODES:
+        raise ConfigError(
+            f"script {name!r}: mode must be one of {list(SCRIPT_MODES)}, got {mode!r}"
+        )
+    auto_restart = raw.get("auto_restart", False)
+    if not isinstance(auto_restart, bool):
+        raise ConfigError(
+            f"script {name!r}: auto_restart must be a boolean, got {auto_restart!r}"
+        )
+    if auto_restart and mode != "service":
+        raise ConfigError(
+            f"script {name!r}: auto_restart requires mode: service"
+        )
+    return Script(
+        name=name, path=path, command=command, venv=venv,
+        mode=mode, auto_restart=auto_restart,
+    )
 
 
 def load(path: Path) -> Config:

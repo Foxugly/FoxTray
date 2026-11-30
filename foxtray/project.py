@@ -114,15 +114,14 @@ class Orchestrator:
                     f"frontend for {project.name!r} exited before its identity could be captured"
                 ) from exc
             frontend_pid = frontend_popen.pid
-        state.save(
-            state.State(
-                active=state.ActiveProject(
-                    name=project.name,
-                    backend_pid=backend_popen.pid,
-                    backend_create_time=backend_ctime,
-                    frontend_pid=frontend_pid,
-                    frontend_create_time=frontend_ctime,
-                )
+        # set_active (not save) so the persisted script services survive.
+        state.set_active(
+            state.ActiveProject(
+                name=project.name,
+                backend_pid=backend_popen.pid,
+                backend_create_time=backend_ctime,
+                frontend_pid=frontend_pid,
+                frontend_create_time=frontend_ctime,
             )
         )
 

@@ -146,3 +146,98 @@ def test_load_legacy_state_without_ctime_fields_drops_entry(
     loaded = state.load()
     assert loaded.active is not None
     assert loaded.active.backend_create_time == 0.0
+
+
+def test_services_roundtrip(tmp_appdata: Path) -> None:
+    snapshot = state.State(
+        active=state.ActiveProject(name="X", backend_pid=1, frontend_pid=None),
+        services={"Worker": state.ServiceRecord(pid=4242, create_time=123.5)},
+    )
+    state.save(snapshot)
+    assert state.load() == snapshot
+
+
+def test_load_old_format_without_services_field(tmp_appdata: Path) -> None:
+    state_path = tmp_appdata / "state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        '{"active": {"name": "X", "backend_pid": 1, "frontend_pid": 2,'
+        ' "backend_create_time": 10.0, "frontend_create_time": 20.0}}',
+        encoding="utf-8",
+    )
+    loaded = state.load()
+    assert loaded.active is not None and loaded.active.name == "X"
+    assert loaded.services == {}
+
+
+def test_load_drops_malformed_service_entry_only(tmp_appdata: Path) -> None:
+    state_path = tmp_appdata / "state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        '{"active": null, "services": {'
+        '"Good": {"pid": 7, "create_time": 1.5},'
+        '"NoCtime": {"pid": 8},'
+        '"BadPid": {"pid": "nine", "create_time": 1.0},'
+        '"BoolPid": {"pid": true, "create_time": 1.0},'
+        '"NotAMapping": 12}}',
+        encoding="utf-8",
+    )
+    assert state.load().services == {"Good": state.ServiceRecord(pid=7, create_time=1.5)}
+
+
+def test_load_ignores_non_mapping_services(tmp_appdata: Path) -> None:
+    state_path = tmp_appdata / "state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text('{"active": null, "services": [1, 2]}', encoding="utf-8")
+    assert state.load() == state.State(active=None)
+
+
+def test_malformed_active_keeps_services(tmp_appdata: Path) -> None:
+    state_path = tmp_appdata / "state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        '{"active": {"name": "X", "stale_key": true},'
+        ' "services": {"W": {"pid": 7, "create_time": 1.0}}}',
+        encoding="utf-8",
+    )
+    loaded = state.load()
+    assert loaded.active is None
+    assert loaded.services == {"W": state.ServiceRecord(pid=7, create_time=1.0)}
+
+
+def test_set_active_preserves_services(tmp_appdata: Path) -> None:
+    state.set_services({"W": state.ServiceRecord(pid=7, create_time=1.0)})
+    state.set_active(state.ActiveProject(name="X", backend_pid=1, frontend_pid=None))
+    state.clear()
+    assert state.load().services == {"W": state.ServiceRecord(pid=7, create_time=1.0)}
+
+
+def test_set_services_preserves_active(tmp_appdata: Path) -> None:
+    active = state.ActiveProject(name="X", backend_pid=1, frontend_pid=None)
+    state.set_active(active)
+    state.set_services({"W": state.ServiceRecord(pid=7, create_time=1.0)})
+    state.clear_services()
+    loaded = state.load()
+    assert loaded.active == active
+    assert loaded.services == {}
+
+
+def test_clear_if_orphaned_preserves_services(
+    tmp_appdata: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state.save(state.State(
+        active=state.ActiveProject(name="X", backend_pid=1, frontend_pid=None),
+        services={"W": state.ServiceRecord(pid=7, create_time=1.0)},
+    ))
+    monkeypatch.setattr(state, "pid_alive", lambda pid, ctime: False)
+    assert state.clear_if_orphaned() is True
+    loaded = state.load()
+    assert loaded.active is None
+    assert loaded.services == {"W": state.ServiceRecord(pid=7, create_time=1.0)}
+
+
+def test_load_non_object_root_is_empty(tmp_appdata: Path) -> None:
+    state_path = tmp_appdata / "state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text("[1, 2]", encoding="utf-8")
+    assert state.load() == state.State(active=None)

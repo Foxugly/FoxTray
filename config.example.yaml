@@ -55,3 +55,14 @@ scripts:
     path: D:\Projects\maintenance-scripts
     venv: .venv
     command: python run_maintenance.py
+
+  # mode: service — a long-running process (worker, watcher, local server...)
+  # started / stopped / restarted from the Scripts menu. FoxTray re-adopts it
+  # if the tray itself restarts. auto_restart (services only) relaunches it
+  # after an unexpected exit, capped at 3 restarts / 120 s.
+  - name: Queue Worker
+    path: D:\Projects\queue-worker
+    venv: .venv
+    command: python worker.py
+    mode: service
+    auto_restart: true

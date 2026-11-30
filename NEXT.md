@@ -6,7 +6,7 @@ Snapshot of 2026-11-30 (Iter 4a → 5c + CI hardening merged; deps pinned + Depe
 
 ## 1. Manual smoke tests to run
 
-The pytest suite runs 350 tests automatically on every commit via GitHub Actions. But the tray UI, Windows balloons, Task Manager interactions, and real process lifecycles need a human on a real Windows machine. Run these in order — each builds on the previous.
+The pytest suite runs 409 tests automatically on every commit via GitHub Actions. But the tray UI, Windows balloons, Task Manager interactions, and real process lifecycles need a human on a real Windows machine. Run these in order — each builds on the previous.
 
 Each file is a checklist; tick items as you go and note any observed issue at the bottom.
 
@@ -18,8 +18,9 @@ Each file is a checklist; tick items as you go and note any observed issue at th
 4. **`docs/manual-tests/iter5a.md`** — Restart, Copy URL, Open logs, tooltip, Open project root
 5. **`docs/manual-tests/iter5b.md`** — validate CLI, `${ENV}` expansion, health_url, auto_start
 6. **`docs/manual-tests/iter5c.md`** — log_retention + Open backend/frontend log
-7. **`docs/manual-tests/iter4c.md`** — build `FoxTray.exe` via PyInstaller
-8. **`docs/manual-tests/iter4d.md`** — Start at login (requires `FoxTray.exe` from step 7)
+7. **`docs/manual-tests/iter6-services.md`** — script services: Start / Stop / Restart, re-adoption, auto-restart (**pending**)
+8. **`docs/manual-tests/iter4c.md`** — build `FoxTray.exe` via PyInstaller
+9. **`docs/manual-tests/iter4d.md`** — Start at login (requires `FoxTray.exe` from step 8)
 
 ### Time estimate
 
@@ -35,7 +36,7 @@ Before any manual test:
 
 ```powershell
 ./.venv/Scripts/python.exe -m pytest -v
-# Expect 350 passed
+# Expect 409 passed
 ```
 
 ---
@@ -156,6 +157,7 @@ Specs exist; no implementation yet.
 - **`docs/superpowers/specs/2026-04-24-foxtray-iter4e-design.md`** — "Update" bundled action (git pull + pip install + npm install + migrate sequencing). Flagged as probably redundant with Iter 4a's per-project tasks. Reopen if you find yourself manually click-chaining those 4 tasks routinely.
 - **Hotkey feature (deferred from Iter 4d)** — pystray has no public API to open its context menu programmatically, so a hotkey would need an alternative action (toggle active project? show status balloon?). Needs a short brainstorming session before writing a spec.
 - **Iter 6 — Multi-active projects** — you explicitly skipped this. Let me know if you change your mind.
+- **Done — script services** (`mode: service`, `auto_restart`): scripts can be long-running processes started / stopped / restarted from the tray, persisted in `state.json` and re-adopted after a FoxTray restart. Automated tests pass; the manual tray test (`docs/manual-tests/iter6-services.md`) is still pending.
 
 ---
 
