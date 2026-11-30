@@ -1,12 +1,12 @@
 # What's next for FoxTray
 
-Snapshot at commit `b67bb61` (Iter 4a → 5c + CI all pushed). This file captures the manual work still on your plate plus how to customize the tray/exe artwork.
+Snapshot of 2026-11-30 (Iter 4a → 5c + CI hardening merged; deps pinned + Dependabot). This file captures the manual work still on your plate plus how to customize the tray/exe artwork.
 
 ---
 
 ## 1. Manual smoke tests to run
 
-The pytest suite runs 252 tests automatically on every commit via GitHub Actions. But the tray UI, Windows balloons, Task Manager interactions, and real process lifecycles need a human on a real Windows machine. Run these in order — each builds on the previous.
+The pytest suite runs 350 tests automatically on every commit via GitHub Actions. But the tray UI, Windows balloons, Task Manager interactions, and real process lifecycles need a human on a real Windows machine. Run these in order — each builds on the previous.
 
 Each file is a checklist; tick items as you go and note any observed issue at the bottom.
 
@@ -35,24 +35,20 @@ Before any manual test:
 
 ```powershell
 ./.venv/Scripts/python.exe -m pytest -v
-# Expect 252 passed
+# Expect 350 passed
 ```
 
 ---
 
 ## 2. GitHub Actions CI
 
-The workflow at `.github/workflows/test.yml` runs `pytest` on `windows-latest` + Python 3.14 with `allow-prereleases: true` pre-configured (so the first CI run shouldn't choke if 3.14 is still flagged as a pre-release on the runner).
-
-**Check the first run:** https://github.com/Foxugly/FoxTray/actions
-
-If it still fails, downgrade the workflow to `python-version: "3.13"` — the codebase uses no 3.14-exclusive features.
+The workflow at `.github/workflows/test.yml` runs ruff + pytest (coverage gate 80 %) on `windows-latest` + Python 3.14, and is green. Dependabot (`.github/dependabot.yml`) proposes pip and Actions updates weekly; majors arrive as separate PRs and need a rebuild + smoke test of the exe.
 
 ---
 
 ## 3. Building the standalone `FoxTray.exe`
 
-PyInstaller 6.20 is already installed in the venv and a first test build has been verified: `dist/FoxTray.exe` (~19.7 MB) runs the CLI correctly when `config.yaml` is placed next to it (`list`, `validate` both work). Iter 4c is end-to-end validated.
+PyInstaller (pinned in `requirements-dev.txt`) is installed in the venv and a first test build has been verified: `dist/FoxTray.exe` (~19.7 MB) runs the CLI correctly when `config.yaml` is placed next to it (`list`, `validate` both work). Iter 4c is end-to-end validated.
 
 To rebuild whenever `.py`, assets, or `__version__` change:
 

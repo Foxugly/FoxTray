@@ -1,5 +1,5 @@
-psutil>=5.9
-PyYAML>=6.0
-requests>=2.31
-pystray>=0.19
-Pillow>=10.0
+psutil==7.2.2
+PyYAML==6.0.4
+requests==2.34.2
+pystray==0.19.5
+Pillow==13.0.0

@@ -1,0 +1,19 @@
+# Weekly version updates, grouped to keep the PR count low.
+# Majors (e.g. Pillow 13 -> 14) are left out of the groups: each needs a look at the
+# release notes and a rebuild + smoke test of FoxTray.exe.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
