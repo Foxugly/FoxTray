@@ -667,3 +667,265 @@ projects:
     assert [p.name for p in app._cfg.projects] == ["B"]
     assert [p.name for p in app._orchestrator._cfg.projects] == ["B"]
     assert icon.menu_updated == 1
+
+
+# --- Script services --------------------------------------------------------
+
+import dataclasses as _dc  # noqa: E402
+
+from foxtray import tasks as tasks_mod  # noqa: E402
+
+_SVC = config.Script(name="Worker", path=Path("D:\\w"), command="python w.py", mode="service")
+_SVC_AUTO = _dc.replace(_SVC, auto_restart=True)
+_ONE = config.Script(name="Git pull", path=Path("D:\\x"), command="git pull")
+
+
+@dataclass
+class _FakeTM:
+    """Stand-in for TaskManager: records run/adopt, serves a fixed snapshot."""
+    running: dict[str, tasks_mod.RunningInfo] = field(default_factory=dict)
+    runs: list[str] = field(default_factory=list)
+    adopted: list[tuple[str, int, float]] = field(default_factory=list)
+    adopt_result: bool = True
+
+    def run(self, key: str, command: list[str], cwd: Path) -> None:
+        self.runs.append(key)
+        self.running[key] = tasks_mod.RunningInfo(pid=999, create_time=9.0)
+
+    def adopt(self, key: str, pid: int, create_time: float) -> bool:
+        self.adopted.append((key, pid, create_time))
+        if self.adopt_result:
+            self.running[key] = tasks_mod.RunningInfo(pid=pid, create_time=create_time)
+        return self.adopt_result
+
+    def snapshot(self) -> dict[str, tasks_mod.RunningInfo]:
+        return dict(self.running)
+
+    def running_keys(self) -> set[str]:
+        return set(self.running)
+
+
+def _svc_app(*scripts: config.Script) -> tuple[tray.TrayApp, _FakeIcon, _FakeTM]:
+    cfg = config.Config(projects=[], scripts=scripts)
+    app = tray.TrayApp(cfg, _FakeOrchestrator(), _StubProcessManager(), toast_manager=_StubToastManager())  # type: ignore[arg-type]
+    icon = _FakeIcon(icon=None)
+    app._icon = icon  # type: ignore[assignment]
+    tm = _FakeTM()
+    app._task_manager = tm  # type: ignore[assignment]
+    return app, icon, tm
+
+
+def test_adopt_services_adopts_alive_and_drops_dead(
+    tmp_appdata: Path, monkeypatch: Any
+) -> None:
+    other = _dc.replace(_SVC, name="Other")
+    app, _icon, tm = _svc_app(_SVC, other)
+    state.save(state.State(active=None, services={
+        "Worker": state.ServiceRecord(pid=11, create_time=1.0),
+        "Other": state.ServiceRecord(pid=22, create_time=2.0),
+        "Removed": state.ServiceRecord(pid=33, create_time=3.0),  # not in config
+    }))
+    monkeypatch.setattr("foxtray.state.pid_alive", lambda pid, ctime: pid == 11)
+
+    app._adopt_services()
+
+    assert tm.adopted == [("script:Worker", 11, 1.0)]
+    assert state.load().services == {"Worker": state.ServiceRecord(pid=11, create_time=1.0)}
+
+
+def test_adopt_services_drops_pid_reuse_mismatch(tmp_appdata: Path, monkeypatch: Any) -> None:
+    app, _icon, tm = _svc_app(_SVC)
+    state.save(state.State(active=None, services={
+        "Worker": state.ServiceRecord(pid=11, create_time=1.0),
+    }))
+
+    class _Recycled:
+        def create_time(self) -> float:
+            return 555.0  # same PID, different process
+
+    monkeypatch.setattr(state.psutil, "Process", lambda pid: _Recycled())
+
+    app._adopt_services()
+
+    assert tm.adopted == []
+    assert state.load().services == {}
+
+
+def test_adopt_services_ignores_oneshot_and_keeps_active(
+    tmp_appdata: Path, monkeypatch: Any
+) -> None:
+    app, _icon, tm = _svc_app(_ONE)
+    active = state.ActiveProject(name="A", backend_pid=1, frontend_pid=None)
+    state.save(state.State(active=active, services={
+        "Git pull": state.ServiceRecord(pid=11, create_time=1.0),
+    }))
+    monkeypatch.setattr("foxtray.state.pid_alive", lambda pid, ctime: True)
+
+    app._adopt_services()
+
+    assert tm.adopted == []
+    assert state.load() == state.State(active=active)
+
+
+def test_run_adopts_services_at_startup(tmp_appdata: Path, monkeypatch: Any) -> None:
+    called: list[bool] = []
+    app, _icon, _tm = _svc_app(_SVC)
+    monkeypatch.setattr(app, "_adopt_services", lambda: called.append(True))
+    import pystray
+
+    class _StubIcon:
+        def __init__(self, **kwargs): pass
+        def run(self): return None
+        def notify(self, message, title=""): pass
+        icon = None
+    monkeypatch.setattr(pystray, "Icon", _StubIcon)
+
+    app.run()
+    assert called == [True]
+
+
+def test_persist_services_records_only_running_services(tmp_appdata: Path) -> None:
+    app, _icon, tm = _svc_app(_SVC, _ONE)
+    tm.running = {
+        "script:Worker": tasks_mod.RunningInfo(pid=5, create_time=50.0),
+        "script:Git pull": tasks_mod.RunningInfo(pid=6, create_time=60.0),
+    }
+    app._persist_services()
+    assert state.load().services == {"Worker": state.ServiceRecord(pid=5, create_time=50.0)}
+
+
+def test_service_user_stop_notifies_stopped(tmp_appdata: Path) -> None:
+    app, icon, tm = _svc_app(_SVC_AUTO)
+    app._on_task_complete("script:Worker", 1, stopped_by_user=True)
+    assert icon.notifications == [("FoxTray", "Worker stopped")]
+    assert tm.runs == []  # no auto-restart on a user stop
+
+
+def test_service_user_restart_is_silent(tmp_appdata: Path) -> None:
+    app, icon, tm = _svc_app(_SVC_AUTO)
+    app._restarting_scripts.add("script:Worker")
+    app._on_task_complete("script:Worker", 1, stopped_by_user=True)
+    assert icon.notifications == []
+    assert tm.runs == []
+
+
+def test_service_crash_notifies_unexpected_with_log(tmp_appdata: Path) -> None:
+    app, icon, tm = _svc_app(_SVC)
+    app._on_task_complete("script:Worker", 0, stopped_by_user=False)
+    assert len(icon.notifications) == 1
+    message = icon.notifications[0][1]
+    assert message.startswith("⚠ Worker stopped unexpectedly — see ")
+    assert message.endswith("script_Worker.log")
+    assert tm.runs == []  # auto_restart off
+
+
+def test_service_crash_drops_persisted_record(tmp_appdata: Path) -> None:
+    app, _icon, _tm = _svc_app(_SVC)
+    state.set_services({"Worker": state.ServiceRecord(pid=5, create_time=50.0)})
+    app._on_task_complete("script:Worker", 1, stopped_by_user=False)
+    assert state.load().services == {}
+
+
+def test_oneshot_user_stop_notifies_stopped(tmp_appdata: Path) -> None:
+    app, icon, _tm = _svc_app(_ONE)
+    app._on_task_complete("script:Git pull", 1, stopped_by_user=True)
+    assert icon.notifications == [("FoxTray", "Git pull stopped")]
+
+
+def test_oneshot_completion_unchanged(tmp_appdata: Path) -> None:
+    app, icon, _tm = _svc_app(_ONE)
+    app._on_task_complete("script:Git pull", 0, stopped_by_user=False)
+    app._on_task_complete("script:Git pull", 2, stopped_by_user=False)
+    assert icon.notifications[0] == ("FoxTray", "Git pull done")
+    assert "Git pull failed — see" in icon.notifications[1][1]
+
+
+def test_service_crash_auto_restarts_within_budget(tmp_appdata: Path) -> None:
+    app, icon, tm = _svc_app(_SVC_AUTO)
+    app._clock = lambda: 1000.0
+    app._on_task_complete("script:Worker", 1, stopped_by_user=False)
+    assert tm.runs == ["script:Worker"]
+    assert any("auto-restarting Worker" in m for _t, m in icon.notifications)
+    assert app._service_restart_history["Worker"] == [1000.0]
+    # The relaunched process is persisted.
+    assert state.load().services == {"Worker": state.ServiceRecord(pid=999, create_time=9.0)}
+
+
+def test_service_auto_restart_gives_up_over_budget(tmp_appdata: Path) -> None:
+    app, icon, tm = _svc_app(_SVC_AUTO)
+    app._clock = lambda: 1000.0
+    app._service_restart_history["Worker"] = [999.0, 999.5, 999.8]
+    app._on_task_complete("script:Worker", 1, stopped_by_user=False)
+    assert tm.runs == []
+    assert any("Worker: auto-restart giving up" in m for _t, m in icon.notifications)
+
+
+def test_service_auto_restart_budget_is_per_service(tmp_appdata: Path) -> None:
+    other = _dc.replace(_SVC_AUTO, name="Other")
+    app, _icon, tm = _svc_app(_SVC_AUTO, other)
+    app._clock = lambda: 1000.0
+    app._service_restart_history["Worker"] = [999.0, 999.5, 999.8]
+    app._on_task_complete("script:Other", 1, stopped_by_user=False)
+    assert tm.runs == ["script:Other"]
+
+
+def test_service_auto_restart_budget_window_expires(tmp_appdata: Path) -> None:
+    app, _icon, tm = _svc_app(_SVC_AUTO)
+    app._clock = lambda: 1000.0
+    app._service_restart_history["Worker"] = [800.0, 850.0, 870.0]  # all > 120 s old
+    app._on_task_complete("script:Worker", 1, stopped_by_user=False)
+    assert tm.runs == ["script:Worker"]
+
+
+def test_service_auto_restart_spawn_failure_notifies(tmp_appdata: Path) -> None:
+    app, icon, tm = _svc_app(_SVC_AUTO)
+
+    def _boom(key: str, command: list[str], cwd: Path) -> None:
+        raise FileNotFoundError("python missing")
+
+    tm.run = _boom  # type: ignore[method-assign]
+    app._on_task_complete("script:Worker", 1, stopped_by_user=False)
+    assert any("auto-restart failed" in m for _t, m in icon.notifications)
+
+
+def test_exit_handler_clears_persisted_services(tmp_appdata: Path) -> None:
+    app, icon, _tm = _svc_app(_SVC)
+    state.set_services({"Worker": state.ServiceRecord(pid=5, create_time=50.0)})
+
+    class _KillAllTM(_FakeTM):
+        def kill_all(self) -> int:
+            return 1
+
+    app._task_manager = _KillAllTM()  # type: ignore[assignment]
+    app._handlers().on_exit()
+    assert icon.stopped is True
+    assert state.load().services == {}
+
+
+def test_run_script_handler_persists_started_service(tmp_appdata: Path) -> None:
+    app, icon, _tm = _svc_app(_SVC)
+    app._handlers().on_run_script(_SVC)
+    assert state.load().services == {"Worker": state.ServiceRecord(pid=999, create_time=9.0)}
+    assert icon.menu_updated >= 1
+
+
+def test_service_exit_before_icon_still_drops_persisted_record(tmp_appdata: Path) -> None:
+    app, _icon, _tm = _svc_app(_SVC)
+    app._icon = None
+    state.set_services({"Worker": state.ServiceRecord(pid=5, create_time=50.0)})
+    app._on_task_complete("script:Worker", 1, stopped_by_user=False)
+    assert state.load().services == {}
+
+
+def test_service_auto_restart_survives_notify_failure(tmp_appdata: Path) -> None:
+    app, icon, tm = _svc_app(_SVC_AUTO)
+    calls = {"n": 0}
+
+    def _flaky_notify(message: str, title: str = "") -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("shell busy")
+
+    icon.notify = _flaky_notify  # type: ignore[method-assign]
+    app._on_task_complete("script:Worker", 1, stopped_by_user=False)
+    assert tm.runs == ["script:Worker"]

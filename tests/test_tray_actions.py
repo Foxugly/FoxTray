@@ -14,14 +14,26 @@ class _FakeTaskManager:
     runs: list[tuple[str, list[str], Path]] = field(default_factory=list)
     raises: Exception | None = None
     killed_count: int = 0
+    stops: list[str] = field(default_factory=list)
+    stop_result: bool = True
+    stop_raises: Exception | None = None
+    events: list[str] = field(default_factory=list)
 
     def run(self, key: str, command: list[str], cwd: Path) -> None:
         if self.raises:
             raise self.raises
         self.runs.append((key, command, cwd))
+        self.events.append(f"run:{key}")
 
     def is_running(self, key: str) -> bool:
         return False
+
+    def stop(self, key: str) -> bool:
+        if self.stop_raises:
+            raise self.stop_raises
+        self.stops.append(key)
+        self.events.append(f"stop:{key}")
+        return self.stop_result
 
     def kill_all(self) -> int:
         return self.killed_count
@@ -614,3 +626,151 @@ def test_on_toggle_autostart_noop_when_not_frozen(
     actions.on_toggle_autostart(icon)
     assert called == []
     assert any("packaged" in message for _title, message in icon.notifications)
+
+
+# --- Script stop / restart / exit-clears-services ----------------------------
+
+
+def _wait_for(predicate: Any, timeout: float = 2.0) -> bool:
+    import time
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+def test_on_stop_script_calls_task_manager_stop_and_on_done() -> None:
+    tm = _FakeTaskManager(stop_result=True)
+    icon = _FakeIcon()
+    done = threading.Event()
+    actions.on_stop_script(tm, _script(), icon, on_done=done.set)
+    assert done.wait(2.0)
+    assert tm.stops == ["script:Git pull"]
+    assert icon.notifications == []  # the "stopped" balloon comes from on_complete
+
+
+def test_on_stop_script_not_running_notifies() -> None:
+    tm = _FakeTaskManager(stop_result=False)
+    icon = _FakeIcon()
+    done = threading.Event()
+    actions.on_stop_script(tm, _script(), icon, on_done=done.set)
+    assert done.wait(2.0)
+    assert icon.notifications == [("FoxTray", "Git pull is not running")]
+
+
+def test_on_stop_script_notifies_on_exception() -> None:
+    tm = _FakeTaskManager(stop_raises=RuntimeError("boom"))
+    icon = _FakeIcon()
+    done = threading.Event()
+    actions.on_stop_script(tm, _script(), icon, on_done=done.set)
+    assert done.wait(2.0)
+    assert icon.notifications == [("FoxTray error", "boom")]
+
+
+def test_on_restart_script_stops_then_runs_and_clears_restarting() -> None:
+    tm = _FakeTaskManager(stop_result=True)
+    icon = _FakeIcon()
+    restarting: set[str] = set()
+    seen_during_stop: list[bool] = []
+    original_stop = tm.stop
+
+    def _stop(key: str) -> bool:
+        seen_during_stop.append(key in restarting)
+        return original_stop(key)
+
+    tm.stop = _stop  # type: ignore[method-assign]
+    done = threading.Event()
+    actions.on_restart_script(tm, _script(), icon, restarting, on_done=done.set)
+    assert done.wait(2.0)
+    assert tm.events == ["stop:script:Git pull", "run:script:Git pull"]
+    assert seen_during_stop == [True]  # key flagged while the old process dies
+    assert restarting == set()
+    assert ("FoxTray", "↻ Git pull restarted") in icon.notifications
+
+
+def test_on_restart_script_notifies_on_run_failure() -> None:
+    tm = _FakeTaskManager(stop_result=True, raises=RuntimeError("spawn failed"))
+    icon = _FakeIcon()
+    restarting: set[str] = set()
+    done = threading.Event()
+    actions.on_restart_script(tm, _script(), icon, restarting, on_done=done.set)
+    assert done.wait(2.0)
+    assert icon.notifications == [("FoxTray error", "spawn failed")]
+    assert restarting == set()
+
+
+def test_on_stop_script_on_done_failure_is_swallowed() -> None:
+    tm = _FakeTaskManager(stop_result=True)
+
+    def _bad() -> None:
+        raise RuntimeError("hook")
+
+    actions.on_stop_script(tm, _script(), _FakeIcon(), on_done=_bad)
+    assert _wait_for(lambda: tm.stops == ["script:Git pull"])
+
+
+def test_on_exit_clears_services_after_kill_all() -> None:
+    tm = _FakeTaskManager(killed_count=1)
+    order: list[str] = []
+    original_kill_all = tm.kill_all
+
+    def _kill_all() -> int:
+        order.append("kill_all")
+        return original_kill_all()
+
+    tm.kill_all = _kill_all  # type: ignore[method-assign]
+
+    class _Icon:
+        stopped = False
+        def notify(self, message: str, title: str = "") -> None: ...
+        def stop(self) -> None:
+            self.stopped = True
+
+    icon = _Icon()
+    actions.on_exit(icon, tm, clear_services=lambda: order.append("clear"))
+    assert order == ["kill_all", "clear"]
+    assert icon.stopped is True
+
+
+def test_on_exit_survives_clear_services_failure() -> None:
+    tm = _FakeTaskManager(killed_count=0)
+
+    class _Icon:
+        stopped = False
+        def notify(self, message: str, title: str = "") -> None: ...
+        def stop(self) -> None:
+            self.stopped = True
+
+    def _boom() -> None:
+        raise OSError("disk")
+
+    icon = _Icon()
+    actions.on_exit(icon, tm, clear_services=_boom)
+    assert icon.stopped is True
+
+
+def test_on_stop_all_and_exit_clears_services() -> None:
+    tm = _FakeTaskManager(killed_count=0)
+    cleared: list[bool] = []
+
+    class _Icon:
+        stopped = False
+        def notify(self, message: str, title: str = "") -> None: ...
+        def stop(self) -> None:
+            self.stopped = True
+
+    actions.on_stop_all_and_exit(
+        _FakeOrchestrator(), _Icon(), set(), active_names=[], task_manager=tm,
+        clear_services=lambda: cleared.append(True),
+    )
+    assert cleared == [True]
+
+
+def test_on_restart_script_reports_old_process_still_running() -> None:
+    import foxtray.tasks as tasks_mod
+    tm = _FakeTaskManager(stop_result=True, raises=tasks_mod.TaskAlreadyRunning("script:Git pull"))
+    icon = _FakeIcon()
+    done = threading.Event()
+    actions.on_restart_script(tm, _script(), icon, set(), on_done=done.set)
+    assert done.wait(2.0)
+    assert icon.notifications == [("FoxTray", "⚠ Git pull did not stop; restart aborted")]

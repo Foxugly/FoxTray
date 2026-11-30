@@ -79,6 +79,8 @@ class Handlers:
     on_copy_url: Callable[[str], None]
     on_open_log: Callable[[Path], None]
     on_toggle_autostart: Callable[[], None]
+    on_stop_script: Callable[[config_mod.Script], None]
+    on_restart_script: Callable[[config_mod.Script], None]
 
 
 def _status_to_icon_state(status: ProjectStatus) -> IconState:
@@ -430,11 +432,34 @@ def _script_spec(
     handlers: Handlers,
     running_tasks: set[str],
 ) -> MenuItemSpec:
-    key = f"script:{script.name}"
-    if key in running_tasks:
+    running = script.key in running_tasks
+    open_log = MenuItemSpec(
+        text="Open log",
+        action=lambda p=paths.task_log_file(script.key): handlers.on_open_log(p),  # noqa: B008
+    )
+    stop = MenuItemSpec(text="Stop", action=lambda s=script: handlers.on_stop_script(s))
+    if script.is_service:
+        if running:
+            return MenuItemSpec(
+                text=f"● {script.name}",
+                submenu=(
+                    stop,
+                    MenuItemSpec(
+                        text="Restart",
+                        action=lambda s=script: handlers.on_restart_script(s),
+                    ),
+                    open_log,
+                ),
+            )
         return MenuItemSpec(
-            text=f"{script.name} (running…)", enabled=False,
+            text=f"○ {script.name}",
+            submenu=(
+                MenuItemSpec(text="Start", action=lambda s=script: handlers.on_run_script(s)),
+                open_log,
+            ),
         )
+    if running:
+        return MenuItemSpec(text=f"{script.name} (running…)", submenu=(stop, open_log))
     return MenuItemSpec(
         text=script.name,
         action=lambda s=script: handlers.on_run_script(s),
@@ -501,6 +526,12 @@ class TrayApp:
         # the poller thread, so no extra locking needed.
         self._auto_restart_history: dict[str, list[float]] = {}
         self._notify_history: dict[tuple[str | None, str], float] = {}
+        # Script services: per-service crash-loop history (touched on task
+        # watcher threads, hence its own lock) and the keys currently being
+        # restarted by the user (their old process' exit stays silent).
+        self._service_restart_history: dict[str, list[float]] = {}
+        self._service_lock = threading.Lock()
+        self._restarting_scripts: set[str] = set()
         # Injectable monotonic clock so tests can drive the time-based guards
         # deterministically.
         self._clock: Callable[[], float] = time.monotonic
@@ -522,6 +553,7 @@ class TrayApp:
 
     def run(self) -> None:
         state_mod.clear_if_orphaned()
+        self._adopt_services()
         self._toast_manager.start()
         self._icon = pystray.Icon(
             name="FoxTray",
@@ -747,25 +779,130 @@ class TrayApp:
             self._user_initiated_stop, on_done=self.request_refresh,
         )
 
-    def _on_task_complete(self, key: str, exit_code: int) -> None:
+    def _script_for_key(self, key: str) -> config_mod.Script | None:
+        with self._lock:
+            scripts = self._cfg.scripts
+        return next((s for s in scripts if s.key == key), None)
+
+    def _adopt_services(self) -> None:
+        """Re-attach to services a previous FoxTray left running (crash, kill).
+
+        Only configured services whose persisted PID is still alive with the
+        same create_time are adopted; everything else is dropped from
+        state.json. Nothing is ever killed here.
+        """
+        try:
+            persisted = state_mod.load().services
+            with self._lock:
+                scripts = tuple(self._cfg.scripts)
+            for script in scripts:
+                record = persisted.get(script.name)
+                if not script.is_service or record is None:
+                    continue
+                if not state_mod.pid_alive(record.pid, record.create_time):
+                    log.info("service %s (pid %s) is gone; dropping it", script.name, record.pid)
+                    continue
+                if self._task_manager.adopt(script.key, record.pid, record.create_time):
+                    log.info("adopted running service %s (pid %s)", script.name, record.pid)
+        except Exception:
+            log.warning("service adoption failed", exc_info=True)
+        self._persist_services()
+
+    def _persist_services(self) -> None:
+        """Write the running configured services to state.json."""
+        try:
+            with self._lock:
+                scripts = tuple(self._cfg.scripts)
+            running = self._task_manager.snapshot()
+            services = {
+                s.name: state_mod.ServiceRecord(pid=info.pid, create_time=info.create_time)
+                for s in scripts
+                if s.is_service and (info := running.get(s.key)) is not None
+            }
+            state_mod.set_services(services)
+        except Exception:
+            log.warning("persisting services failed", exc_info=True)
+
+    def _after_script_change(self) -> None:
+        """Hook run after a user Start / Stop / Restart of a script."""
+        self._persist_services()
+        if self._icon is not None:
+            try:
+                self._icon.update_menu()
+            except Exception:
+                log.warning("update_menu after script change failed", exc_info=True)
+
+    def _on_task_complete(self, key: str, exit_code: int, stopped_by_user: bool = False) -> None:
+        script = self._script_for_key(key)
+        # Persist first (even before the icon exists, e.g. an adopted service
+        # dying during startup) so state.json never keeps a dead service.
+        if script is not None and script.is_service:
+            self._persist_services()
         if self._icon is None:
             return
-        display_name = key.rsplit(":", 1)[-1]
+        display_name = script.name if script is not None else key.rsplit(":", 1)[-1]
+        log_path = paths.task_log_file(key)
+        # Decided up front so a failing balloon can't cancel the relaunch.
+        relaunch = (
+            not stopped_by_user and script is not None and script.is_service and script.auto_restart
+        )
         try:
-            if exit_code == 0:
+            if stopped_by_user:
+                # A user Restart already says "restarted" — keep the stop silent.
+                if key not in self._restarting_scripts:
+                    self._icon.notify(f"{display_name} stopped", title="FoxTray")
+            elif script is not None and script.is_service:
+                self._icon.notify(
+                    f"⚠ {display_name} stopped unexpectedly — see {log_path}",
+                    title="FoxTray",
+                )
+            elif exit_code == 0:
                 self._icon.notify(f"{display_name} done", title="FoxTray")
             else:
-                log_path = paths.task_log_file(key)
                 self._icon.notify(
                     f"⚠ {display_name} failed — see {log_path}",
                     title="FoxTray",
                 )
         except Exception:
             log.warning("notify after task %s completion failed", key, exc_info=True)
+        if relaunch and script is not None:
+            self._maybe_auto_restart_service(script)
         try:
             self._icon.update_menu()
         except Exception:
             log.warning("update_menu after task %s failed", key, exc_info=True)
+
+    def _maybe_auto_restart_service(self, script: config_mod.Script) -> None:
+        """Relaunch a crashed ``auto_restart`` service, with the same
+        crash-loop budget as projects (``_AUTO_RESTART_MAX`` per
+        ``_AUTO_RESTART_WINDOW_S``), tracked per service."""
+        icon = self._icon
+        if icon is None:
+            return
+        now = self._clock()
+        with self._service_lock:
+            allowed, recent = within_restart_budget(
+                self._service_restart_history.get(script.name, []),
+                now, _AUTO_RESTART_WINDOW_S, _AUTO_RESTART_MAX,
+            )
+            if allowed:
+                recent.append(now)
+            self._service_restart_history[script.name] = recent
+        if not allowed:
+            log.warning("auto-restart giving up for service %s (crash loop)", script.name)
+            icon.notify(
+                f"⚠ {script.name}: auto-restart giving up (crash loop)", title="FoxTray",
+            )
+            return
+        icon.notify(f"↻ auto-restarting {script.name}", title="FoxTray")
+        try:
+            self._task_manager.run(script.key, script.resolved_command(), script.path)
+        except tasks.TaskAlreadyRunning:
+            pass  # the user started it again in the meantime
+        except Exception as exc:
+            log.warning("auto-restart of service %s failed", script.name, exc_info=True)
+            icon.notify(f"⚠ {script.name}: auto-restart failed: {exc}", title="FoxTray error")
+        self._persist_services()
 
     def _build_menu(self) -> tuple[pystray.MenuItem, ...]:
         # pystray only calls _build_menu after icon.run() has set self._icon,
@@ -836,6 +973,13 @@ class TrayApp:
             finally:
                 self.request_refresh()
 
+        def _after_script(fn: Callable[[], None]) -> None:
+            """Run a script handler, then persist services + refresh the menu."""
+            try:
+                fn()
+            finally:
+                self._after_script_change()
+
         # Lambdas read self._user_initiated_stop at click time, not menu-open
         # time. _poll_tick may atomically swap the set between menu-open and
         # click; capturing the old reference would silently drop the user's
@@ -852,12 +996,19 @@ class TrayApp:
                     orch, icon, self._user_initiated_stop, _active_names()
                 )
             ),
-            on_exit=lambda: actions.on_exit(icon, tm),
+            on_exit=lambda: actions.on_exit(icon, tm, state_mod.clear_services),
             on_stop_all_and_exit=lambda: actions.on_stop_all_and_exit(
                 orch, icon, self._user_initiated_stop, _active_names(), tm,
+                state_mod.clear_services,
             ),
             on_run_task=lambda p, t: actions.on_run_task(tm, p, t, icon),
-            on_run_script=lambda s: actions.on_run_script(tm, s, icon),
+            on_run_script=lambda s: _after_script(lambda: actions.on_run_script(tm, s, icon)),
+            on_stop_script=lambda s: actions.on_stop_script(
+                tm, s, icon, on_done=self._after_script_change,
+            ),
+            on_restart_script=lambda s: actions.on_restart_script(
+                tm, s, icon, self._restarting_scripts, on_done=self._after_script_change,
+            ),
             on_about=lambda: actions.on_about(icon),
             on_restart=lambda p: actions.on_restart(
                 orch, p, icon, self._user_initiated_stop, on_done=self.request_refresh,
